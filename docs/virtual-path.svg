@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="510" height="90" viewBox="0 0 510 90" role="img" aria-labelledby="title">
+  <title id="title">In drive:///reports/file.pdf, drive selects the mount and reports/file.pdf is relative to its root.</title>
+  <rect width="510" height="90" rx="8" fill="#172334"/>
+  <g font-family="monospace" font-size="26">
+    <text x="20" y="38" fill="#91e4cd">drive</text>
+    <text x="99" y="38" fill="#e1e9f2">:///</text>
+    <text x="162" y="38" fill="#f3cd88">reports/file.pdf</text>
+  </g>
+  <path d="M20 47h78" stroke="#91e4cd"/>
+  <path d="M162 47h250" stroke="#f3cd88"/>
+  <g font-family="sans-serif" font-size="15" fill="#e1e9f2">
+    <text x="20" y="72">Mount name</text>
+    <text x="162" y="72">Path inside the mounted folder</text>
+  </g>
+</svg>

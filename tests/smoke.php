@@ -78,11 +78,15 @@ try {
     $tree = $files->listContents('APP:///', recursive: true)->toArray();
     verify(count($tree) === 2 && $tree[1]->isFile() && $tree[1]->path() === 'archive/report.bin', 'Recursive listing must include nested files with mount-relative paths.');
 
-    rename("$root/app/archive/report.bin.enc.bin", "$root/app/archive/report.bin");
-    verify($files->exists('app:///archive/report.bin'), 'Legacy encrypted files must still be found.');
-    verify($files->read('app:///archive/report.bin') === $data, 'Legacy ciphertext must remain readable.');
-    $files->write('app:///archive/report.bin', $data);
-    verify(!file_exists("$root/app/archive/report.bin"), 'Rewriting legacy ciphertext must remove the old name.');
+    foreach (['.enc', ''] as $oldSuffix) {
+        $oldPath = "$root/app/archive/report.bin$oldSuffix";
+        rename("$root/app/archive/report.bin.enc.bin", $oldPath);
+        verify($files->exists('app:///archive/report.bin'), 'Legacy encrypted files must still be found.');
+        verify($files->listContents('app:///archive')->toArray()[0]->path() === 'archive/report.bin', 'Legacy filenames must stay virtual.');
+        verify($files->read('app:///archive/report.bin') === $data, 'Legacy ciphertext must remain readable.');
+        $files->write('app:///archive/report.bin', $data);
+        verify(!file_exists($oldPath), 'Rewriting legacy ciphertext must remove the old name.');
+    }
     $files->copy('app:///archive/report.bin', 'local:///decrypted.bin');
     verify(file_get_contents("$root/local/decrypted.bin") === $data, 'Copies must use the destination naming and encryption policy.');
 

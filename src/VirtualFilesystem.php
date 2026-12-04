@@ -27,6 +27,7 @@ use Sabre\DAV\Client as WebDavClient;
 final class VirtualFilesystem
 {
     private const ENCRYPTED_SUFFIX = '.enc.bin';
+    private const STORAGE_SUFFIXES = [self::ENCRYPTED_SUFFIX, '.enc'];
 
     private array $filesystems = [];
     private array $localRoots = [];
@@ -230,6 +231,9 @@ final class VirtualFilesystem
             if ($existingPath === null || $existingPath === $preferredPath) {
                 throw UnableToReadFile::fromLocation($uri, previous: $error);
             }
+            if ($key === null) {
+                throw new RuntimeException("Configure the encryption key before reading $uri.");
+            }
             $content = $fs->read($existingPath);
         }
 
@@ -244,16 +248,18 @@ final class VirtualFilesystem
     public function write(string $uri, #[\SensitiveParameter] string $content): void
     {
         [$fs, $path, $uri, $key, $localPath] = $this->resolve($uri);
-        $encryptedPath = $this->encryptedPath($path, $localPath);
-        if ($key === null && $fs->fileExists($encryptedPath)) {
+        $target = $key === null ? $path : $this->encryptedPath($path, $localPath);
+        $obsolete = $this->storedEncryptedPaths($fs, $path, $localPath, except: $target);
+        if ($key === null && $obsolete) {
             throw new RuntimeException("Configure the encryption key before replacing $uri.");
         }
+        if ($key !== null && $fs->fileExists($path)) {
+            $obsolete[] = $path;
+        }
 
-        // Remove an older unsuffixed file only after its encrypted replacement is stored.
-        $replaceLegacy = $key !== null && $fs->fileExists($path);
-        $fs->write($key === null ? $path : $encryptedPath, ContentEncryption::encode($content, $uri, $key));
-        if ($replaceLegacy) {
-            $fs->delete($path);
+        $fs->write($target, ContentEncryption::encode($content, $uri, $key));
+        foreach ($obsolete as $oldPath) {
+            $fs->delete($oldPath);
         }
     }
 
@@ -276,16 +282,13 @@ final class VirtualFilesystem
     public function delete(string $uri): void
     {
         [$fs, $path, , , $localPath] = $this->resolve($uri);
-        $encryptedPath = $this->encryptedPath($path, $localPath);
-        if ($fs->fileExists($encryptedPath)) {
-            if ($fs->fileExists($path)) {
-                $fs->delete($path);
-            }
-            $fs->delete($encryptedPath);
-            return;
+        $storedPaths = $this->storedEncryptedPaths($fs, $path, $localPath);
+        if (!$storedPaths || $fs->fileExists($path)) {
+            $storedPaths[] = $path;
         }
-
-        $fs->delete($path);
+        foreach (array_reverse($storedPaths) as $storedPath) {
+            $fs->delete($storedPath);
+        }
     }
 
     /**
@@ -316,12 +319,10 @@ final class VirtualFilesystem
             return;
         }
         if ($sourceLocal !== null && $destinationLocal !== null) {
-            if ($this->existingFilePath($sourceFs, $sourcePath, $sourceKey !== null, $sourceLocal) === $sourcePath . self::ENCRYPTED_SUFFIX) {
-                $sourceLocal .= self::ENCRYPTED_SUFFIX;
-            }
-            if ($this->existingFilePath($destinationFs, $destinationPath, $destinationKey !== null, $destinationLocal) === $destinationPath . self::ENCRYPTED_SUFFIX) {
-                $destinationLocal .= self::ENCRYPTED_SUFFIX;
-            }
+            $storedSource = $this->existingFilePath($sourceFs, $sourcePath, $sourceKey !== null, $sourceLocal) ?? $sourcePath;
+            $storedDestination = $this->existingFilePath($destinationFs, $destinationPath, $destinationKey !== null, $destinationLocal) ?? $destinationPath;
+            $sourceLocal .= substr($storedSource, strlen($sourcePath));
+            $destinationLocal .= substr($storedDestination, strlen($destinationPath));
             $sourceStat = @stat($sourceLocal);
             $destinationStat = @stat($destinationLocal);
             if ($sourceLocal === $destinationLocal
@@ -344,7 +345,7 @@ final class VirtualFilesystem
     public function size(string $uri): int
     {
         [$fs, $path, $canonical, $key, $localPath] = $this->resolve($uri);
-        if ($key === null && $this->existingFilePath($fs, $path, false, $localPath) === $path . self::ENCRYPTED_SUFFIX) {
+        if ($key === null && ($this->existingFilePath($fs, $path, false, $localPath) ?? $path) !== $path) {
             throw new RuntimeException("Configure the encryption key before reading $canonical.");
         }
         return $key === null ? $fs->fileSize($path) : strlen($this->read($uri));
@@ -416,12 +417,25 @@ final class VirtualFilesystem
     }
 
     /** Translate an encrypted backing path while checking the final local component. */
-    private function encryptedPath(string $path, ?string $localPath): string
+    private function encryptedPath(string $path, ?string $localPath, string $suffix = self::ENCRYPTED_SUFFIX): string
     {
-        if ($localPath !== null && is_link($localPath . self::ENCRYPTED_SUFFIX)) {
+        if ($localPath !== null && is_link($localPath . $suffix)) {
             throw new RuntimeException('Symbolic links are unsupported within local locations.');
         }
-        return $path . self::ENCRYPTED_SUFFIX;
+        return $path . $suffix;
+    }
+
+    /** Collect all encrypted representations before changing storage so interrupted migrations can be retried. */
+    private function storedEncryptedPaths(Filesystem $fs, string $path, ?string $localPath, ?string $except = null): array
+    {
+        $paths = [];
+        foreach (self::STORAGE_SUFFIXES as $suffix) {
+            $candidate = $this->encryptedPath($path, $localPath, $suffix);
+            if ($candidate !== $except && $fs->fileExists($candidate)) {
+                $paths[] = $candidate;
+            }
+        }
+        return $paths;
     }
 
     /** Select the encrypted or plain representation, falling back to the other existing file. */
@@ -430,11 +444,23 @@ final class VirtualFilesystem
         if (!$encrypted && $fs->fileExists($path)) {
             return $path;
         }
-        $encryptedPath = $this->encryptedPath($path, $localPath);
-        if ($fs->fileExists($encryptedPath)) {
-            return $encryptedPath;
+        foreach (self::STORAGE_SUFFIXES as $suffix) {
+            $encryptedPath = $this->encryptedPath($path, $localPath, $suffix);
+            if ($fs->fileExists($encryptedPath)) {
+                return $encryptedPath;
+            }
         }
         return $encrypted && $fs->fileExists($path) ? $path : null;
+    }
+
+    private static function storageSuffix(string $name): ?string
+    {
+        foreach (self::STORAGE_SUFFIXES as $suffix) {
+            if (str_ends_with(strtolower($name), $suffix)) {
+                return $suffix;
+            }
+        }
+        return null;
     }
 
     /**
@@ -448,17 +474,20 @@ final class VirtualFilesystem
         foreach ($listing as $entry) {
             $path = $entry->path();
             $directory = $entry->isDir() ? $path : dirname($path);
-            if (str_contains(strtolower($directory) . '/', self::ENCRYPTED_SUFFIX . '/')) {
-                continue;
+            foreach (explode('/', $directory) as $segment) {
+                if (self::storageSuffix($segment) !== null) {
+                    continue 2;
+                }
             }
             if ($entry->isDir()) {
                 yield $entry;
                 continue;
             }
 
-            if (str_ends_with(strtolower($path), self::ENCRYPTED_SUFFIX)) {
-                $path = substr($path, 0, -strlen(self::ENCRYPTED_SUFFIX));
-                if ($path === '' || str_ends_with($path, '/') || str_ends_with(strtolower($path), self::ENCRYPTED_SUFFIX)) {
+            $suffix = self::storageSuffix($path);
+            if ($suffix !== null) {
+                $path = substr($path, 0, -strlen($suffix));
+                if ($path === '' || str_ends_with($path, '/') || self::storageSuffix($path) !== null) {
                     continue;
                 }
                 $entry = new FileAttributes($path, $entry->fileSize(), $entry->visibility(), $entry->lastModified(), 'application/octet-stream');
@@ -529,7 +558,7 @@ final class VirtualFilesystem
         }
         foreach ($path === '' ? [] : explode('/', $path) as $segment) {
             if ($segment === '' || $segment === '.' || $segment === '..' || str_ends_with($segment, '.')
-                || trim($segment) !== $segment || str_ends_with(strtolower($segment), self::ENCRYPTED_SUFFIX)
+                || trim($segment) !== $segment || self::storageSuffix($segment) !== null
             ) {
                 throw new InvalidArgumentException('Invalid virtual path segment.');
             }

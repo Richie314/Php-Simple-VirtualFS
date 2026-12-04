@@ -12,7 +12,7 @@ RUN apt-get update \
     && printf 'upload_max_filesize=16M\npost_max_size=18M\nsession.cookie_httponly=1\nsession.cookie_samesite=Strict\ndisplay_errors=Off\n' > "$PHP_INI_DIR/conf.d/demo.ini"
 
 WORKDIR /workspace
-COPY composer.* ./
+COPY composer.json ./
 COPY src/ src/
 RUN COMPOSER_ALLOW_SUPERUSER=1 composer install --no-interaction --prefer-dist --no-dev
 COPY tests/ tests/

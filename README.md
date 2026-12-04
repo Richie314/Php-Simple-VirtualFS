@@ -5,9 +5,12 @@
 ![PHP 8.3+](https://img.shields.io/badge/PHP-8.3%2B-777BB4?logo=php)
 [![MIT license](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
-A PHP 8.3+ Composer library for named storage locations, client-side file encryption, and PDF and image manipulation.
-Each `VirtualFilesystem` instance owns its mounts.
-Pass virtual paths to the package methods using `scheme:///relative/path`.
+Use one PHP API to write a file locally, copy it to Google Drive or S3, and read it back by its virtual path.
+Each `VirtualFilesystem` instance owns its mounts and can encrypt files before they leave PHP.
+
+![In drive:///reports/file.pdf, drive selects the mount and reports/file.pdf is the path inside it.](docs/virtual-path.svg)
+
+[🚀 Quick start](#quick-start) · [☁️ Google Drive](#google-drive) · [🔐 Encryption](#encryption) · [🖼️ PDFs and images](#pdfs-and-images) · [🧪 Docker tests](#run-the-tests)
 
 ## Install
 
@@ -22,10 +25,16 @@ Local, S3-compatible, Google Drive, WebDAV and read-only HTTP/HTTPS support come
 
 ```mermaid
 flowchart LR
-    A["PHP application or multipart upload"] --> B["VirtualFilesystem<br/>scheme:///path"]
-    B --> C["Optional encryption"]
-    C --> D["Local, S3, Google Drive, WebDAV, HTTP(S)<br/>or a custom adapter"]
-    B -. "metadata request" .-> D
+    App["PHP application"]
+    VFS["VirtualFilesystem"]
+    Storage["Local <br /> S3 <br /> Google Drive <br /> WebDAV"]
+    HTTP["HTTP / HTTPS"]
+    Custom["Other Flysystem <br /> storage"]
+
+    App --> VFS
+    VFS -->|Read and write| Storage
+    VFS -->|Read known paths| HTTP
+    VFS -->|Mount an adapter| Custom
 ```
 
 ## Quick start
@@ -94,25 +103,43 @@ For a custom adapter, pass `type` to `mount()` or use its default adapter class 
 
 ## Google Drive
 
-1. In Google Cloud, create a project, enable the **Google Drive API**, and configure the OAuth consent screen.
-   For an external app in Testing, add the Drive account as a test user.
-2. Create a **Web application** OAuth client.
-   Copy its client ID and secret.
-   To obtain a token with Google's OAuth Playground, add `https://developers.google.com/oauthplayground` to its authorized redirect URIs.
-3. In the Playground settings, enable **Use your own OAuth credentials** and enter the ID and secret.
-   Request offline access and authorize with the Drive account.
-   Choose a scope that covers the target folder and operations.
-   For example, `https://www.googleapis.com/auth/drive` allows reading and writing existing files the account can access.
-   Exchange the authorization code for tokens and save the **refresh token**.
-4. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_REFRESH_TOKEN` in your application's secret configuration.
-   Use the Drive folder path as the third argument to `mountGoogleDrive`, or `/` for the configured Drive root.
-   For a shared folder, copy the ID from the part after `/folders/` in its Drive URL and pass it as `sharedFolderId`.
+### Prepare the folder and OAuth client
 
-[Google OAuth setup](https://developers.google.com/identity/protocols/oauth2/web-server) · [OAuth Playground](https://developers.google.com/oauthplayground/) · [Drive scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
+1. Sign in to Google Drive with the account the application will use.
+   For this example, create a folder named `VirtualFS Demo` directly under **My Drive** and put a sample PDF named `file.pdf` in it.
+   If another person owns the folder, ask them to share it with this account with **Editor** access for writes.
+2. Open the Google Cloud console, use the project picker to create or select a project, and keep that project selected for the remaining steps.
+   [Google Cloud console](https://console.cloud.google.com/)
+3. Open **APIs & Services → Library**, search for **Google Drive API**, open its page and click **Enable**.
+4. Open **Google Auth Platform** and click **Get started** if prompted.
+   Enter an app name, support email and contact email.
+   Choose **External** for a personal Google account or **Internal** for an app limited to your Google Workspace organization.
+5. For an external app in **Testing**, open **Audience → Test users → Add users** and add the exact email address from step 1.
+   Refresh tokens issued in Testing for the Drive scope expire after seven days.
+6. In **Data Access → Add or remove scopes**, select `https://www.googleapis.com/auth/drive` and save.
+   This scope lets the app read and write existing files the account can access, including the sample PDF.
+   Choosing a mount folder limits VirtualFS paths but the OAuth grant covers the account's accessible Drive files.
+   [Drive scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
+7. In **Clients → Create client**, choose **Web application**, give the client a name and add `https://developers.google.com/oauthplayground` under **Authorized redirect URIs**.
+   Create the client and save its **client ID** and **client secret** in your application's secret configuration.
 
-<details>
-<summary>Connect with a refresh token</summary>
+### Obtain a refresh token
 
+1. Open OAuth Playground, click the settings gear, choose **Server-side** OAuth flow and **Offline** access, and enable **Use your own OAuth credentials**.
+   Enter the client ID and secret from the previous section and close the settings panel.
+   [OAuth Playground](https://developers.google.com/oauthplayground/)
+2. In Playground **Step 1**, enter `https://www.googleapis.com/auth/drive` in the scope input and click **Authorize APIs**.
+   Sign in with the Drive account that has access to the folder and grant the requested permission.
+3. In Playground **Step 2**, click **Exchange authorization code for tokens** and copy the **Refresh token** field.
+   If the field is empty, choose **Prompt for consent** in Playground settings and repeat authorization and exchange.
+4. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_REFRESH_TOKEN` in the environment of the PHP process.
+   Keep the secret and tokens out of source control.
+   [Google OAuth setup](https://developers.google.com/identity/protocols/oauth2/web-server)
+
+### Mount the folder and check access
+
+With the package's Composer autoloader loaded, run this example using the same environment as your application.
+It lists the mounted folder so you can verify the account and root before enabling writes.
 
 ```php
 $client = new \Google\Client();
@@ -123,13 +150,16 @@ if (isset($token['error'])) {
     throw new RuntimeException('Google Drive authorization failed.');
 }
 
-$files->mountGoogleDrive('drive', new \Google\Service\Drive($client), 'My_App_Root');
-$files->copy('app:///archive/summary.txt', 'drive:///summary.txt');
+$files = new \Richie314\SimpleVirtualFS\VirtualFilesystem();
+$files->mountGoogleDrive('drive', new \Google\Service\Drive($client), 'VirtualFS Demo');
+foreach ($files->listContents('drive:///') as $entry) {
+    echo $entry->path(), PHP_EOL;
+}
 ```
 
-</details>
-
-Pass the Drive adapter's `sharedFolderId` or `teamDriveId` options where needed.
+You should see `file.pdf` and can read it with `$files->read('drive:///file.pdf')`.
+For a folder shared with the account, copy its ID from the part after `/folders/` in its Drive URL and mount it with `root: '/', options: ['sharedFolderId' => $folderId]`.
+For a shared drive, use the adapter's `teamDriveId` option.
 Use unique file and folder names within each directory because Drive permits duplicate names and the adapter resolves by path.
 The mount is intended for ordinary uploaded files such as PDFs and images.
 [Google Drive adapter setup and limitations](https://github.com/masbug/flysystem-google-drive-ext)
@@ -301,10 +331,20 @@ Simple VirtualFS encrypts content in PHP before sending it to storage and authen
 It uses libsodium XChaCha20-Poly1305 with a fresh random nonce on every write.
 The storage adapter receives ciphertext, while the key stays in your application.
 File names, folder listings, modification times and stored sizes remain visible.
-Encrypted files are stored with an added `.enc.bin` suffix, so `secure:///summary.txt` is stored as `summary.txt.enc.bin`.
-Use the original virtual URI for every operation.
-Folder listings return the original names, and `.enc.bin` is reserved in virtual paths.
-Existing encrypted files stored without the suffix remain readable and switch to the new name when rewritten.
+On every writable adapter, VirtualFS adds `.enc.bin` to the stored name for both mount-wide encryption and per-file keys.
+
+```mermaid
+flowchart LR
+    A["Application URI<br/>drive:///file.pdf"] -->|"write() encrypts"| B["File in Google Drive<br/>file.pdf.enc.bin"]
+    B -->|"read() decrypts"| A
+```
+
+Use the original URI for reads, copies, moves and deletes.
+Directory listings show `file.pdf`.
+Encrypted files from versions that used `.enc` or no suffix remain readable and adopt `.enc.bin` on their next write.
+
+**Upgrade note** — Virtual paths reserve both `.enc.bin` and `.enc` (case-insensitive).
+If an older installation uses ordinary file or folder names ending in `.enc`, move those files to other virtual paths with the previous version before upgrading.
 
 Generate each key once with `base64_encode(random_bytes(32))` and save the encoded value in a local secret store or protected environment configuration.
 Decode the value before passing the 32 raw bytes to the library.
@@ -373,21 +413,28 @@ Downscaling preserves aspect ratio and format, skips upscaling, and treats quali
 Smaller dimensions can still result in a larger encoded file.
 File reads, uploads, encryption, transfers and media processing buffer whole files, so size workload limits to available memory.
 
-In a source checkout, run `composer install` and `composer test` for the smoke test.
+## Run the tests
 
-Try both remote backends locally using the [Docker Compose demo](demo/README.md) from the source checkout.
+From the repository root, run the same checks as CI with Docker and a POSIX shell.
 
-## Testing and releasing
+```sh
+sh tests/docker.sh
+```
 
-GitHub Actions runs the Composer validation, PHP syntax checks and smoke tests in Docker on PHP 8.3, 8.4 and 8.5.
-The smoke tests use local storage and need no cloud credentials.
+GitHub Actions runs the suite automatically on pushes to `master`, and the manual release workflow runs it before tagging.
+The runner builds the PHP 8.3 image, validates Composer metadata, lints the PHP source, and runs the storage, encryption and media smoke tests against temporary local files.
+The build installs dependencies inside the image and the test suite needs no cloud credentials.
+To select another PHP version from the CI matrix, run `PHP_VERSION=8.4 sh tests/docker.sh` or `PHP_VERSION=8.5 sh tests/docker.sh`.
 
-To enable publishing, submit the public repository to Packagist once and add the `PACKAGIST_USERNAME` and `PACKAGIST_API_TOKEN` repository secrets.
-Use a Packagist account with update access to `richie314/simple-virtualfs`. [Packagist publishing and API setup](https://packagist.org/about#how-to-update-packages)
+With PHP and Composer installed locally, run `composer install` and `composer test` for the smoke suite.
+For an interactive S3 and Google Drive setup, see the [Docker Compose demo](demo/README.md).
+
+## Releasing
 
 Run **Test and release** from the repository's Actions tab with a new stable version such as `1.2.3`.
-After all PHP versions pass, the workflow tags the tested commit as `v1.2.3`, creates a GitHub release, and asks Packagist to refresh the package.
-If only the Packagist update fails, fix the credentials or package registration and use **Re-run failed jobs** to retry the update.
+After all PHP versions pass, the workflow tags the tested commit as `v1.2.3` and creates a GitHub release.
+For automatic package updates, configure the GitHub integration for the repository on Packagist.
+[Packagist update setup](https://packagist.org/about#how-to-update-packages)
 
 ## License
 
